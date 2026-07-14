@@ -1,0 +1,87 @@
+name: Build Lightway Android AAR
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      lightway-ref:
+        description: "expressvpn/lightway git ref to build"
+        required: false
+        default: main
+
+env:
+  # Versions pinned by upstream (nix/modules/constants.nix)
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
+  ANDROID_PLATFORM_VERSION: "36"
+  CARGO_NDK_VERSION: "3.5.4"
+  # Incremental compilation is useless in CI and doubles target/ size
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-aar:
+    runs-on: ubuntu-latest
+    steps:
+      # Rust release build for 4 ABIs + NDK needs headroom on the runner
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Checkout lightway
+        uses: actions/checkout@v4
+        with:
+          repository: expressvpn/lightway
+          ref: ${{ inputs.lightway-ref || 'main' }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK components
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "platforms;android-${ANDROID_PLATFORM_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" || true
+          test -d "$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust Android targets
+        run: |
+          rustup target add \
+            aarch64-linux-android \
+            armv7-linux-androideabi \
+            i686-linux-android \
+            x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
+      - name: Install cargo-ndk and cargo-make
+        run: cargo binstall -y "cargo-ndk@${CARGO_NDK_VERSION}" cargo-make
+
+      # Upstream commits a local.properties pointing at a nix-store SDK
+      # path; it overrides ANDROID_HOME, so drop it.
+      - name: Remove nix-specific local.properties
+        run: rm -f lightway-client/src/platform/android/local.properties
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build AAR
+        run: cargo make build-android
+
+      - name: Upload AAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightway-aar
+          path: lightway-client/src/platform/android/lightway/build/outputs/aar/*.aar
+          if-no-files-found: error
